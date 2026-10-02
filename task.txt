@@ -1,0 +1,21 @@
+# finData에서 migration 완료 된 파일들 : 
+> sec/utils/pdf.py
+> sec/utils/const.py
+> sec/facts/company_specific_fin.py
+> sec/utils/financials.py
+> sec/utils/filings.py
+> sec/utils/_cik.py
+
+
+# 다음 할 일
+> sec/utils/_pdf_worker.py 어떻게 옮겨야되나 어떻게 해야하나 파악. 옮긴다면 how?
+
+
+(26.10.1.2321(목)) 
+> finData의 root directory의 download.py에서도 일부 filing을 받기 위한 것들 옮김
+> finData에서 sec/utils/pdf.py의 내용은 전부 옮김
+> finData의 sec/utils/const.py의 내용도 전부 옮김
+> sec/facts/company_specific_fin.py의 내용도 전부 옮김
+> sec/utils/financials.py의 내용도 전부 옮김
+> sec/utils/filings.py의 내용도 전부 옮김
+> sec/utils/_cik.py의 내용도 전부 옮김
