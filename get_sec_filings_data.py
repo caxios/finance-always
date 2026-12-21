@@ -1,24 +1,80 @@
 # ==============================================================================
-# region : Environments and Configs and packages
+# region : CLI 사용법 (cmd / PowerShell / terminal)
 # ==============================================================================
 """
-This codes always should be copy-and-pasted to the top of any scripts you create, to use any functionality of this project. 
-So run this first.
-"""
+SEC 공시(10-K, 10-Q, 8-K, Form 4 ...)를 PDF로 다운로드하는 CLI.
+결과물은 ./output/ 폴더에 저장된다 (--out 으로 변경 가능).
 
+[사전 준비 - 최초 1회]
+    pip install -r requirements.txt
+    python -m playwright install chromium
+    .env 에 DEFAULT_SEC_USER_AGENT="이름 이메일" 설정 (SEC가 요구하는 User-Agent)
+      (FINDATA_SEC_USER_AGENT 환경변수가 있으면 그것이 우선)
+
+[명령어 형식]
+    python get_sec_filings_data.py [TICKER ...] [FORM] [시작일] [종료일] [--out 폴더]
+
+    - TICKER : 맨 앞에 1개 이상. 숫자 없는 영문 (예: AAPL, BRK.B). 생략 시 AAPL
+    - FORM   : 공시 종류 (10-K, 10-Q, 8-K, 4, S-1 ...). 생략 시 10-K
+               쉼표로 여러 개 가능: 10-K,10-Q
+    - 날짜   : YYYY-MM-DD. 접수일(filing date) 기준, 양끝 포함.
+               날짜가 없으면 → 가장 최근 1건만 PDF로
+               날짜가 있으면 → 기간 내 전부 (2건 이상이면 ZIP)
+    - 티커가 2개 이상이면 → ZIP 1개로 합치고 각 파일명 앞에 "TICKER_" 를 붙인다.
+      한 티커가 실패해도 나머지는 계속 받고, 끝에 실패 목록을 보여준다.
+
+[예시]
+    python get_sec_filings_data.py                                      # AAPL 최신 10-K
+    python get_sec_filings_data.py TSLA                                 # TSLA 최신 10-K
+    python get_sec_filings_data.py MSFT 10-Q                            # MSFT 최신 10-Q
+    python get_sec_filings_data.py AAPL 10-K 2019-01-01 2024-12-31      # 기간 내 전부 -> ZIP
+    python get_sec_filings_data.py TSLA AAPL 10-Q 2020-01-01 2026-06-30 # 두 회사 -> ZIP 1개
+    python get_sec_filings_data.py AAPL 4 2020-01-01 2026-06-30         # Form 4 (내부자 거래)
+    python get_sec_filings_data.py NVDA 10-K,10-Q 2024-01-01 2025-12-31 # 10-K와 10-Q 함께
+    python get_sec_filings_data.py AAPL 10-K --out D:\\filings          # 저장 폴더 지정
+
+[주의]
+    - 공시 1건마다 headless Chromium으로 렌더링하므로 기간/티커가 많으면 오래 걸린다.
+    - "SEC RATE-LIMITED" 가 뜨면 몇 분 기다렸다가 다시 실행.
+    - Jupyter 안이 아니라 터미널에서 실행할 것.
+"""
+# endregion
+
+
+
+# ==============================================================================
+# region : Environments and Configs and packages
+# ==============================================================================
+# This codes always should be copy-and-pasted to the top of any scripts you create, to use any functionality of this project.
+# So run this first.
+# (주석으로 둔 이유: `from __future__` 앞에는 파일 docstring 하나만 올 수 있어서
+#  여기에 문자열 블록을 두면 SyntaxError가 난다.)
+
+from __future__ import annotations
+
+import asyncio
 import io
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 import requests
-from __future__ import annotations
 from typing import Any
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 from functools import lru_cache
+
+# Load .env sitting next to this script (DEFAULT_SEC_USER_AGENT, TAVILY_API_KEY, ...)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
 
 # SEC requires a descriptive User-Agent ("Sample Company AdminContact@email.com").
 # Override per-deployment with FINDATA_SEC_USER_AGENT; this is the single source
@@ -27,6 +83,9 @@ _DEFAULT_SEC_USER_AGENT = os.environ.get("DEFAULT_SEC_USER_AGENT")
 SEC_USER_AGENT = os.environ.get("FINDATA_SEC_USER_AGENT", _DEFAULT_SEC_USER_AGENT)
 HEADERS = {"User-Agent": SEC_USER_AGENT}
 # TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY")
+
+# Where the CLI writes its PDFs/ZIPs (override with --out).
+OUT_DIR = Path(__file__).resolve().parent / "output"
 
 
 # constants required by SEC API
@@ -40,12 +99,10 @@ DEFAULT_FORMS = {"10-K", "10-Q"}
 # Exit code the subprocess worker uses to signal a SEC rate-limit block, so the
 # parent can re-raise SECAccessBlocked instead of a generic RuntimeError.
 _WORKER_BLOCKED_CODE = 3
-# Project root (the dir containing the ``findata`` package) — passed to the
-# render subprocess on PYTHONPATH so it can import findata no matter what its
-# working directory is (e.g. a notebook opened from an unrelated folder).
-_PROJECT_ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
+# Hidden CLI flag: the PDF render subprocess is THIS script re-launched as
+# ``python get_sec_filings_data.py --_pdf-worker <spec.json>`` (replaces
+# finData's separate ``findata/sec/_pdf_worker.py``). Not meant for humans.
+_WORKER_FLAG = "--_pdf-worker"
 # Phrases that appear only on SEC's rate-limit interstitial, not in real
 # filings. Matched against the loaded page's HTML to detect a block.
 _SEC_BLOCK_MARKERS = (
@@ -97,7 +154,17 @@ def _pad_cik(cik: str) -> str:
     return cik.zfill(10)
 
 
+def _require_user_agent() -> None:
+    """SEC rejects requests without a declared User-Agent — fail early and clearly."""
+    if not SEC_USER_AGENT:
+        raise RuntimeError(
+            "SEC User-Agent is not set. Add DEFAULT_SEC_USER_AGENT=\"Name you@email.com\" "
+            "to .env (or set FINDATA_SEC_USER_AGENT)."
+        )
+
+
 def _get_json(url: str) -> dict:
+    _require_user_agent()
     resp = requests.get(url, headers=HEADERS, timeout=30)
     resp.raise_for_status()
     time.sleep(REQUEST_DELAY)
@@ -286,6 +353,7 @@ def _fetch_filing_html_by_url(
     its automated-tool interstitial, retry with exponential backoff, then raise
     :class:`SECAccessBlocked`.
     """
+    _require_user_agent()
     for attempt in range(max_attempts):
         resp = requests.get(url, headers=HEADERS, timeout=60)
         resp.raise_for_status()
@@ -367,12 +435,11 @@ def _render_urls_isolated(urls: list[str], page_format: str, wait_ms: int) -> by
     this surfaces as ``WinError 10014`` / "no running event loop". A fresh child
     process has none of that baggage: it sets the Proactor policy and runs the
     render exactly like a plain script.
-    """
-    import json
-    import subprocess
-    import tempfile
 
-    tmpdir = tempfile.mkdtemp(prefix="findata_pdf_")
+    The child is this very file run with the hidden ``--_pdf-worker`` flag
+    (see :func:`_pdf_worker_main`), so no separate worker module is needed.
+    """
+    tmpdir = tempfile.mkdtemp(prefix="sec_pdf_")
     spec_path = os.path.join(tmpdir, "spec.json")
     out_path = os.path.join(tmpdir, "out.bin")
     try:
@@ -387,17 +454,12 @@ def _render_urls_isolated(urls: list[str], page_format: str, wait_ms: int) -> by
                 f,
             )
 
-        # Ensure the worker can import findata regardless of its CWD.
-        env = dict(os.environ)
-        env["PYTHONPATH"] = (
-            _PROJECT_ROOT + os.pathsep + env.get("PYTHONPATH", "")
-        ).rstrip(os.pathsep)
-
         proc = subprocess.run(
-            [sys.executable, "-m", "findata.sec._pdf_worker", spec_path],
+            [sys.executable, os.path.abspath(__file__), _WORKER_FLAG, spec_path],
             capture_output=True,
             text=True,
-            env=env,
+            encoding="utf-8",
+            errors="replace",
         )
         if proc.returncode == _WORKER_BLOCKED_CODE:
             raise SECAccessBlocked(proc.stderr.strip() or "SEC blocked the request.")
@@ -421,14 +483,16 @@ def _render_urls_isolated(urls: list[str], page_format: str, wait_ms: int) -> by
 """
 downloads any types of SEC filings as pdf or as html files.
 
-if you are using colab, then type in the cell as : 
-!python backend/download_filings.py AAPL 10-K 2023 2024 --out /content/filings
+if you are using local machine, then type in the terminal as (4 for form4) :
+python get_sec_filings_data.py AAPL 4 2023-01-01 2024-12-31
 
-if you are using local machine, then type in the terminal as (4 for form4) : 
-python backend/download_filings.py AAPL 4 2023 2024 --out /content/filings
+if you are using colab, then type in the cell as :
+!python get_sec_filings_data.py AAPL 10-K 2023-01-01 2024-12-31 --out /content/filings
+
+(전체 사용법은 파일 맨 위 "CLI 사용법" region 참고)
 
 downloading filing from SEC requires a browser automation tool(e.g. chronium, selenium, playwrite, etc).
-and we use headless version of it. 
+and we use headless version of it.
 
 """
 
@@ -832,3 +896,316 @@ def get_financials(ticker: str) -> list[dict[str, Any]]:
 
 
 
+# ==============================================================================
+# region : PDF render worker (subprocess entry point)
+# ==============================================================================
+"""
+_render_urls_isolated() 가 이 파일을 아래처럼 자식 프로세스로 다시 실행한다:
+
+    python get_sec_filings_data.py --_pdf-worker <spec.json>
+
+사람이 직접 칠 명령어는 아니다. (finData의 findata/sec/_pdf_worker.py 를 대체)
+
+Protocol:
+    - spec.json: ``{urls, page_format, wait_ms, out_path}``.
+    - On success: writes the PDF/ZIP bytes to ``out_path`` and exits 0.
+    - On SEC rate-limit block: writes the message to stderr and exits with
+      ``_WORKER_BLOCKED_CODE`` so the parent re-raises ``SECAccessBlocked``.
+    - On any other error: exits non-zero with the traceback on stderr.
+"""
+
+
+def _pdf_worker_main(spec_path: str) -> int:
+    with open(spec_path, encoding="utf-8") as f:
+        spec = json.load(f)
+
+    # Windows: Playwright requires the Proactor event loop. Set it before the
+    # render path touches asyncio (the parent may have run under a Selector
+    # policy installed by Jupyter/Tornado).
+    if sys.platform.startswith("win"):
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+    try:
+        data = _render_urls(spec["urls"], spec["page_format"], spec["wait_ms"])
+    except SECAccessBlocked as e:
+        sys.stderr.write(str(e))
+        return _WORKER_BLOCKED_CODE
+
+    with open(spec["out_path"], "wb") as f:
+        f.write(data)
+    return 0
+
+# endregion
+
+
+
+# ==============================================================================
+# region : CLI (command line) - SEC filings -> PDF / ZIP
+# ==============================================================================
+"""
+명령어 사용법은 파일 맨 위 "CLI 사용법" region 참고.
+
+    python get_sec_filings_data.py TSLA AAPL 10-Q 2020-01-01 2026-06-30
+"""
+
+ZIP_MAGIC = b"PK\x03\x04"
+
+# A ticker is pure letters (optionally with '.'/'-', e.g. BRK.B) and no digits.
+# Every SEC form token carries a digit (10-K, 10-Q, 8-K, 4, S-1), and dates are
+# YYYY-MM-DD, so "leading letter-only tokens = tickers" splits the args cleanly.
+_TICKER_RE = re.compile(r"^[A-Za-z][A-Za-z.\-]*$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+###-------------- Shared ZIP helpers --------------###
+def _writestr_unique(zf: zipfile.ZipFile, name: str, data: bytes,
+                     seen: dict[str, int]) -> None:
+    """Write *data* into *zf* under *name*, disambiguating collisions."""
+    if name in seen:
+        seen[name] += 1
+        stem, dot, ext = name.rpartition(".")
+        name = f"{stem}_{seen[name]}.{ext}" if dot else f"{name}_{seen[name]}"
+    else:
+        seen[name] = 0
+    zf.writestr(name, data)
+
+
+def _add_to_zip(zf: zipfile.ZipFile, ticker: str, data: bytes,
+                fallback_name: str, seen: dict[str, int]) -> None:
+    """Add one ticker's download result into *zf*, prefixed with the ticker.
+
+    ``data`` is either raw PDF bytes (a single match) or ZIP bytes (many
+    matches). A ZIP is flattened — each member is re-added as ``TICKER_member``;
+    single bytes become ``TICKER_<fallback_name>``.
+    """
+    if data[:4] == ZIP_MAGIC:
+        src = zipfile.ZipFile(io.BytesIO(data))
+        for info in src.infolist():
+            if info.is_dir():
+                continue
+            member = info.filename.rsplit("/", 1)[-1]
+            _writestr_unique(zf, f"{ticker}_{member}", src.read(info), seen)
+    else:
+        _writestr_unique(zf, f"{ticker}_{fallback_name}", data, seen)
+
+
+def _download_multi(tickers, fetch_fn, fallback_name, out_dir: Path,
+                    out_stem: str, noun: str) -> int:
+    """Fetch each ticker, merge results into one ticker-prefixed ZIP, report.
+
+    ``fetch_fn(ticker)`` returns PDF/ZIP bytes. Per-ticker failures are caught
+    so one bad ticker never sinks the rest (continue-and-report).
+    """
+    buf = io.BytesIO()
+    seen: dict[str, int] = {}
+    succeeded: list[str] = []
+    failed: list[tuple[str, str]] = []
+
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for t in tickers:
+            print(f"  - {t} ...", end=" ", flush=True)
+            try:
+                data = fetch_fn(t)
+            except SECAccessBlocked as e:
+                print("SEC RATE-LIMITED")
+                failed.append((t, f"SEC rate-limited: {e}"))
+                continue
+            except (ValueError, RuntimeError) as e:
+                print("skipped")
+                failed.append((t, str(e)))
+                continue
+            except Exception as e:  # noqa: BLE001 - keep going, record the reason
+                print("error")
+                failed.append((t, f"{type(e).__name__}: {e}"))
+                continue
+
+            before = len(zf.namelist())
+            _add_to_zip(zf, t, data, fallback_name, seen)
+            added = len(zf.namelist()) - before
+            print(f"ok ({added} file{'' if added == 1 else 's'})")
+            succeeded.append(t)
+
+    if not succeeded:
+        print(f"\n[FAILED] No {noun} downloaded for any ticker:")
+        for t, why in failed:
+            print(f"  - {t}: {why}")
+        return 1
+
+    out_path = out_dir / f"{out_stem}.zip"
+    payload = buf.getvalue()
+    out_path.write_bytes(payload)
+
+    names = zipfile.ZipFile(io.BytesIO(payload)).namelist()
+    print(f"\nSaved: {out_path}")
+    print(f"  size : {len(payload):,} bytes")
+    print(f"  type : ZIP with {len(names)} {noun} from {len(succeeded)} ticker(s)")
+    for n in names:
+        print(f"           - {n}")
+    if failed:
+        print(f"\n  {len(failed)} ticker(s) failed:")
+        for t, why in failed:
+            print(f"           - {t}: {why}")
+    print("\nSUCCESS - unzip the file above.")
+    return 0
+
+
+def _ticker_stem(tickers: list[str]) -> str:
+    """Short filename stem for a group of tickers."""
+    return "_".join(tickers) if len(tickers) <= 4 else f"{len(tickers)}tickers"
+
+
+def _pop_out_dir(args: list[str]) -> tuple[list[str], Path]:
+    """Strip ``--out DIR`` (or ``--out=DIR``) from *args*; default ./output."""
+    rest: list[str] = []
+    out_dir = OUT_DIR
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--out" and i + 1 < len(args):
+            out_dir = Path(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--out="):
+            out_dir = Path(a.split("=", 1)[1])
+        else:
+            rest.append(a)
+        i += 1
+    return rest, out_dir
+
+
+###-------------- Filings --------------###
+def _split_filing_args(args: list[str]):
+    """Parse ``[TICKER...] [FORM] [DATE_FROM] [DATE_TO]``.
+
+    Returns ``(tickers, form, date_from, date_to)``.
+    """
+    tickers: list[str] = []
+    idx = 0
+    while idx < len(args) and _TICKER_RE.match(args[idx]):
+        tickers.append(args[idx].upper())
+        idx += 1
+
+    form = None
+    dates: list[str] = []
+    for tok in args[idx:]:
+        if _DATE_RE.match(tok):
+            dates.append(tok)
+        else:
+            form = tok.upper()  # last non-date token wins as the form
+
+    if not tickers:
+        tickers = ["AAPL"]
+    form = form or "10-K"
+    date_from = dates[0] if dates else None
+    date_to = dates[1] if len(dates) > 1 else None
+    return tickers, form, date_from, date_to
+
+
+def _form_slug(form: str) -> str:
+    """Filename-safe form label: '10-K' -> '10K', '10-K,10-Q' -> '10K+10Q'."""
+    return form.replace("-", "").replace(",", "+").replace(" ", "")
+
+
+def _run_filing_single(ticker, form, date_from, date_to, out_dir: Path) -> int:
+    """Download SEC filing(s) as PDF for a single ticker."""
+    if date_from or date_to:
+        print(f"Downloading all {form} for {ticker} in [{date_from} .. {date_to}] ...")
+    else:
+        print(f"Downloading latest {form} for {ticker} ...")
+
+    try:
+        # No output_path here: we inspect the bytes first to pick .pdf vs .zip,
+        # then write with the correct extension.
+        data = download_filing_pdf_by_ticker(
+            ticker,
+            form_type=form,
+            date_from=date_from,
+            date_to=date_to,
+        )
+    except SECAccessBlocked as e:
+        print("\n[SEC RATE-LIMITED] SEC blocked the request:")
+        print(f"  {e}")
+        print("  Wait a few minutes and try again; set FINDATA_SEC_USER_AGENT.")
+        return 1
+    except ValueError as e:
+        print(f"\n[BAD INPUT] {e}")
+        return 1
+    except RuntimeError as e:
+        print(f"\n[ERROR] {e}")
+        return 1
+
+    is_zip = data[:4] == ZIP_MAGIC
+    is_pdf = data[:5] == b"%PDF-"
+
+    suffix = f"_{date_from}_{date_to}" if (date_from or date_to) else ""
+    ext = "zip" if is_zip else "pdf"
+    out_path = out_dir / f"{ticker}_{_form_slug(form)}{suffix}.{ext}"
+    out_path.write_bytes(data)
+
+    print(f"\nSaved: {out_path}")
+    print(f"  size : {len(data):,} bytes")
+    if is_zip:
+        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        print(f"  type : ZIP with {len(names)} filing(s)")
+        for n in names:
+            print(f"           - {n}")
+        print("\nSUCCESS - unzip the file above.")
+        return 0
+    if is_pdf:
+        print("  type : single PDF")
+        print("\nSUCCESS - open the file above.")
+        return 0
+
+    print("\nSomething is off - not a clean PDF/ZIP. Tell Claude this output.")
+    return 1
+
+
+def _run_filing(args: list[str]) -> int:
+    """Download SEC filing(s) as PDF for one or more tickers."""
+    args, out_dir = _pop_out_dir(args)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tickers, form, date_from, date_to = _split_filing_args(args)
+
+    if len(tickers) == 1:
+        return _run_filing_single(tickers[0], form, date_from, date_to, out_dir)
+
+    if date_from or date_to:
+        print(f"Downloading all {form} for {', '.join(tickers)} "
+              f"in [{date_from} .. {date_to}] ...")
+    else:
+        print(f"Downloading latest {form} for {', '.join(tickers)} ...")
+
+    suffix = f"_{date_from}_{date_to}" if (date_from or date_to) else ""
+    fallback = f"{_form_slug(form)}{suffix}.pdf"
+    out_stem = f"{_ticker_stem(tickers)}_{_form_slug(form)}{suffix}"
+
+    def fetch(ticker: str) -> bytes:
+        return download_filing_pdf_by_ticker(
+            ticker, form_type=form, date_from=date_from, date_to=date_to,
+        )
+
+    return _download_multi(tickers, fetch, fallback, out_dir, out_stem, "filing(s)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+
+    # Internal: PDF render subprocess (see "PDF render worker" region).
+    if argv and argv[0] == _WORKER_FLAG:
+        return _pdf_worker_main(argv[1])
+
+    if argv and argv[0].lower() in ("-h", "--help", "help"):
+        print(__doc__ or "See the 'CLI 사용법' region at the top of this file.")
+        return 0
+
+    # finData의 download.py 호환: 맨 앞의 "filing" 토큰은 있어도/없어도 됨.
+    if argv and argv[0].lower() == "filing":
+        argv = argv[1:]
+
+    return _run_filing(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+# endregion

@@ -17,3 +17,5 @@ langgraph
 langchain-core
 sec-cik-mapper
 requests
+playwright
+tavily-python
